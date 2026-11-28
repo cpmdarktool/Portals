@@ -7,7 +7,7 @@ import sqlite3
 from threading import Thread
 from flask import Flask
 from aiogram import Bot, Dispatcher, types, F
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile, CopyTextButton
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
@@ -387,6 +387,55 @@ async def price_wrong_chat(message: types.Message):
     await message.reply(
         "⚠️ Команда /price работает только в <b>автоматизации чатов</b> "
         "(бизнес-подключение). В самом боте она недоступна."
+    )
+
+# ============================================================
+# СКРЫТАЯ КОМАНДА /spec — добавляет https:// к ссылке
+# Пользователь отправляет ссылку → бот возвращает её с https://
+# При нажатии на ссылку — копируется в буфер
+# ============================================================
+
+# Временное хранилище: user_id → ожидает ссылку
+spec_waiting = {}
+
+@dp.message(F.text == "/spec")
+async def spec_command(message: types.Message):
+    if get_user_role(message.from_user.id) not in ["admin", "user"]:
+        return
+
+    spec_waiting[message.from_user.id] = True
+    await message.answer(
+        "🔗 Скинь ссылку на подарок (например: <code>t.me/nft/12345</code>):"
+    )
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def spec_receive_link(message: types.Message):
+    user_id = message.from_user.id
+
+    # Обрабатываем только если пользователь в режиме ожидания ссылки
+    if not spec_waiting.get(user_id):
+        return
+
+    spec_waiting.pop(user_id, None)
+
+    raw = message.text.strip()
+
+    # Убираем уже существующий https:// или http://, чтобы не дублировать
+    cleaned = re.sub(r"^https?://", "", raw, flags=re.IGNORECASE)
+    full_url = f"https://{cleaned}"
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="📋 Скопировать ссылку",
+            copy_text=CopyTextButton(text=full_url)
+        )]
+    ])
+
+    await message.answer(
+        f"Ваша ссылка: <code>{full_url}</code>\n\n"
+        f"Нажми на ссылку или кнопку ниже, чтобы скопировать:",
+        reply_markup=keyboard,
+        disable_web_page_preview=True
     )
 
 # ============================================================
