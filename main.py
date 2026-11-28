@@ -105,19 +105,9 @@ TEXTS = {
 
 ZW = "\u200b"
 
-async def send_with_retry(coro_func, retries=3, delay=1):
-    """Повторяет вызов до retries раз. Возвращает результат или None."""
-    for attempt in range(retries):
-        try:
-            return await coro_func()
-        except Exception as e:
-            logging.error(f"Попытка {attempt + 1}/{retries} не удалась: {e}")
-            if attempt < retries - 1:
-                await asyncio.sleep(delay)
-    return None
 
-async def create_offer(chat_id, user_id, user_full_name, command_text, business_connection_id=None):
-    """Отправляет оффер. Возвращает True при успехе, False при ошибке."""
+def build_offer_content(message: types.Message, command_text: str):
+    """Парсит команду и возвращает (lang, final_text, keyboard, price_text) или None."""
     command = command_text.split()[0].lower()
     lang = "ru" if command == "/price" else ("en" if command == "/prace" else "zh")
     t = TEXTS[lang]
@@ -125,13 +115,13 @@ async def create_offer(chat_id, user_id, user_full_name, command_text, business_
     pattern = r"^/(price|prace|proce)\s+(https?://\S+)\s+([\d\.]+)\s+(gram|stars)(?:\s+(@\w+))?$"
     match = re.match(pattern, command_text, re.IGNORECASE)
     if not match:
-        return False
+        return None
 
     _, nft_link, price_value, currency, target_user = match.groups()
     price_text = f"{price_value} ⭐" if currency.lower() == "stars" else f"{price_value} 💎"
 
     nft_name_formatted = nft_link.split('/')[-1].replace('-', '').capitalize()
-    user_link = f"<a href='tg://user?id={user_id}'>{user_full_name}</a>"
+    user_link = f"<a href='tg://user?id={message.from_user.id}'>{message.from_user.full_name}</a>"
 
     final_text = t["offer"].format(
         hidden=ZW * 3,
@@ -148,8 +138,54 @@ async def create_offer(chat_id, user_id, user_full_name, command_text, business_
         ]
     ])
 
+    return lang, final_text, keyboard, price_text
+
+
+async def edit_to_offer(message: types.Message, business_connection_id: str) -> bool:
+    """Редактирует сообщение с командой, превращая его в оффер. Возвращает True при успехе."""
+    content = build_offer_content(message, message.text)
+    if not content:
+        return False
+
+    _, final_text, keyboard, _ = content
+
+    try:
+        await bot.edit_message_text(
+            text=final_text,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            business_connection_id=business_connection_id,
+            reply_markup=keyboard,
+            disable_web_page_preview=False
+        )
+        return True
+    except Exception as e:
+        logging.error(f"Не удалось отредактировать команду в оффер: {e}")
+        return False
+
+
+async def send_with_retry(coro_func, retries=3, delay=1):
+    """Повторяет вызов до retries раз. Возвращает результат или None."""
+    for attempt in range(retries):
+        try:
+            return await coro_func()
+        except Exception as e:
+            logging.error(f"Попытка {attempt + 1}/{retries} не удалась: {e}")
+            if attempt < retries - 1:
+                await asyncio.sleep(delay)
+    return None
+
+
+async def send_new_offer(message: types.Message, business_connection_id: str = None) -> bool:
+    """Fallback: отправляет оффер новым сообщением. Возвращает True при успехе."""
+    content = build_offer_content(message, message.text)
+    if not content:
+        return False
+
+    _, final_text, keyboard, _ = content
+
     result = await send_with_retry(lambda: bot.send_message(
-        chat_id=chat_id,
+        chat_id=message.chat.id,
         text=final_text,
         business_connection_id=business_connection_id,
         reply_markup=keyboard,
@@ -157,6 +193,7 @@ async def create_offer(chat_id, user_id, user_full_name, command_text, business_
     ))
 
     return result is not None
+
 
 @dp.message(F.text == "/start")
 async def start_command(message: types.Message):
@@ -311,7 +348,8 @@ async def reject_user(callback: types.CallbackQuery):
 
 # ============================================================
 # /price — только бизнес-чаты (автоматизация чатов)
-# Сначала отправляем оффер → если успешно, удаляем команду
+# Основной путь: РЕДАКТИРУЕМ сообщение с командой → оффер
+# Fallback: если редактирование не удалось — отправляем новое + удаляем старое
 # ============================================================
 
 @dp.business_message(F.text.regexp(r"^/(price|prace|proce)\s+"))
@@ -322,17 +360,17 @@ async def handle_business_price(message: types.Message):
     if get_user_role(message.from_user.id) not in ["admin", "user"]:
         return
 
-    # 1. Отправляем оффер и ждём результат
-    sent_ok = await create_offer(
-        message.chat.id,
-        message.from_user.id,
-        message.from_user.full_name,
-        message.text,
-        message.business_connection_id
-    )
+    # 1. Пробуем превратить команду в оффер (редактирование на месте)
+    edited = await edit_to_offer(message, message.business_connection_id)
 
-    # 2. Удаляем команду только если оффер реально ушёл
-    if sent_ok:
+    if edited:
+        return
+
+    # 2. Fallback: отправить новое сообщение и удалить команду
+    logging.info("Редактирование не удалось, использую fallback (send + delete)")
+    sent = await send_new_offer(message, message.business_connection_id)
+
+    if sent:
         try:
             await bot.delete_business_messages(
                 business_connection_id=message.business_connection_id,
