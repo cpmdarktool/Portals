@@ -105,7 +105,19 @@ TEXTS = {
 
 ZW = "\u200b"
 
+async def send_with_retry(coro_func, retries=3, delay=1):
+    """Повторяет вызов до retries раз. Возвращает результат или None."""
+    for attempt in range(retries):
+        try:
+            return await coro_func()
+        except Exception as e:
+            logging.error(f"Попытка {attempt + 1}/{retries} не удалась: {e}")
+            if attempt < retries - 1:
+                await asyncio.sleep(delay)
+    return None
+
 async def create_offer(chat_id, user_id, user_full_name, command_text, business_connection_id=None):
+    """Отправляет оффер. Возвращает True при успехе, False при ошибке."""
     command = command_text.split()[0].lower()
     lang = "ru" if command == "/price" else ("en" if command == "/prace" else "zh")
     t = TEXTS[lang]
@@ -113,19 +125,19 @@ async def create_offer(chat_id, user_id, user_full_name, command_text, business_
     pattern = r"^/(price|prace|proce)\s+(https?://\S+)\s+([\d\.]+)\s+(gram|stars)(?:\s+(@\w+))?$"
     match = re.match(pattern, command_text, re.IGNORECASE)
     if not match:
-        return
+        return False
 
     _, nft_link, price_value, currency, target_user = match.groups()
     price_text = f"{price_value} ⭐" if currency.lower() == "stars" else f"{price_value} 💎"
-    
+
     nft_name_formatted = nft_link.split('/')[-1].replace('-', '').capitalize()
     user_link = f"<a href='tg://user?id={user_id}'>{user_full_name}</a>"
 
     final_text = t["offer"].format(
-        hidden=ZW * 3, 
-        nft_link=nft_link, 
-        user_link=user_link, 
-        price=price_text, 
+        hidden=ZW * 3,
+        nft_link=nft_link,
+        user_link=user_link,
+        price=price_text,
         nft_name=nft_name_formatted
     )
 
@@ -136,16 +148,15 @@ async def create_offer(chat_id, user_id, user_full_name, command_text, business_
         ]
     ])
 
-    try:
-        await bot.send_message(
-            chat_id=chat_id,
-            text=final_text,
-            business_connection_id=business_connection_id,
-            reply_markup=keyboard,
-            disable_web_page_preview=False
-        )
-    except Exception as e:
-        logging.error(f"Ошибка при отправке офера: {e}")
+    result = await send_with_retry(lambda: bot.send_message(
+        chat_id=chat_id,
+        text=final_text,
+        business_connection_id=business_connection_id,
+        reply_markup=keyboard,
+        disable_web_page_preview=False
+    ))
+
+    return result is not None
 
 @dp.message(F.text == "/start")
 async def start_command(message: types.Message):
@@ -161,7 +172,7 @@ async def start_command(message: types.Message):
         f"🆔 ID: <code>{user_id}</code>\n"
         f"🔗 Юзернейм: @{message.from_user.username or 'нет'}"
     )
-    
+
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="✅ Принять", callback_data=f"approve:{user_id}"),
@@ -188,11 +199,11 @@ async def admin_panel(message: types.Message):
         "❌ <code>/del [ID]</code> — Удалить пользователя по ID\n"
         "📥 <code>/download_db</code> — Скачать файл базы\n"
     )
-    
+
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📥 Скачать базу (users.db)", callback_data="download_db")]
     ])
-    
+
     await message.answer(text, reply_markup=keyboard)
 
 @dp.message(F.text == "/list_users")
@@ -206,7 +217,7 @@ async def list_users(message: types.Message):
     for u_id, role in users:
         icon = "👑" if role == "admin" else "👤"
         text += f"{icon} <code>{u_id}</code> — {role}\n"
-    
+
     await message.answer(text)
 
 @dp.message(F.text.startswith("/add_admin"))
@@ -240,12 +251,12 @@ async def add_user_cmd(message: types.Message):
 @dp.message(F.text.startswith("/del"))
 async def del_user_cmd(message: types.Message):
     if get_user_role(message.from_user.id) != "admin": return
-    
+
     args = message.text.split()
     if len(args) < 2:
         await message.answer("❌ Формат: /del 123456789 (ID пользователя)")
         return
-        
+
     try:
         target_id = int(args[1])
     except ValueError:
@@ -255,7 +266,7 @@ async def del_user_cmd(message: types.Message):
     if target_id == MAIN_ADMIN_ID:
         await message.answer("❌ Нельзя удалить главного админа.")
         return
-        
+
     del_user(target_id)
     await message.answer(f"✅ Пользователь {target_id} удален из базы.")
 
@@ -283,7 +294,7 @@ async def approve_user(callback: types.CallbackQuery):
     if get_user_role(callback.from_user.id) != "admin": return
     user_id = int(callback.data.split(":")[1])
     add_user(user_id, "user")
-    
+
     await callback.message.edit_text(f"✅ Пользователь <code>{user_id}</code> одобрен.")
     try:
         await bot.send_message(user_id, "🎉 Ваша заявка одобрена! Теперь вы можете использовать /price.")
@@ -299,27 +310,20 @@ async def reject_user(callback: types.CallbackQuery):
     await callback.answer()
 
 # ============================================================
-# /price — РАБОТАЕТ ТОЛЬКО В БИЗНЕС-ЧАТАХ (автоматизация чатов)
+# /price — только бизнес-чаты (автоматизация чатов)
+# Сначала отправляем оффер → если успешно, удаляем команду
 # ============================================================
 
 @dp.business_message(F.text.regexp(r"^/(price|prace|proce)\s+"))
 async def handle_business_price(message: types.Message):
-    # Работает только при наличии бизнес-подключения
     if not message.business_connection_id:
         return
 
     if get_user_role(message.from_user.id) not in ["admin", "user"]:
         return
 
-    try:
-        await bot.delete_business_messages(
-            business_connection_id=message.business_connection_id,
-            message_ids=[message.message_id]
-        )
-    except Exception as e:
-        logging.error(f"Не удалось удалить команду: {e}")
-
-    await create_offer(
+    # 1. Отправляем оффер и ждём результат
+    sent_ok = await create_offer(
         message.chat.id,
         message.from_user.id,
         message.from_user.full_name,
@@ -327,7 +331,17 @@ async def handle_business_price(message: types.Message):
         message.business_connection_id
     )
 
-# Опционально: подсказка, если /price пишут в самом боте (личка)
+    # 2. Удаляем команду только если оффер реально ушёл
+    if sent_ok:
+        try:
+            await bot.delete_business_messages(
+                business_connection_id=message.business_connection_id,
+                message_ids=[message.message_id]
+            )
+        except Exception as e:
+            logging.error(f"Не удалось удалить команду: {e}")
+
+# Подсказка, если /price пишут в самом боте (личка)
 @dp.message(F.text.regexp(r"^/(price|prace|proce)\s+"))
 async def price_wrong_chat(message: types.Message):
     if get_user_role(message.from_user.id) not in ["admin", "user"]:
@@ -347,7 +361,7 @@ async def accept_offer(callback: types.CallbackQuery):
         price_str, lang = parts[1], parts[2]
         t = TEXTS[lang]
 
-        target_username = "portalNftReplayer" 
+        target_username = "portalNftReplayer"
         gift_link = f"tg://send_gift?to={target_username}"
 
         new_text = t["accepted"].format(transfer_bot="@portals_nftbot", price=price_str)
@@ -376,7 +390,7 @@ async def decline_offer(callback: types.CallbackQuery):
 
 async def main():
     Thread(target=run_flask, daemon=True).start()
-    asyncio.create_task(keep_alive()) 
+    asyncio.create_task(keep_alive())
     print("Бот запущен.")
     await dp.start_polling(bot, allowed_updates=["business_connection", "business_message", "callback_query", "message"])
 
