@@ -112,15 +112,22 @@ def build_offer_content(message: types.Message, command_text: str):
     lang = "ru" if command == "/price" else ("en" if command == "/prace" else "zh")
     t = TEXTS[lang]
 
-    pattern = r"^/(price|prace|proce)\s+(https?://\S+)\s+([\d\.]+)\s+(gram|stars)(?:\s+(@\w+))?$"
+    # https:// и http:// теперь ОПЦИОНАЛЬНЫ
+    pattern = r"^/(price|prace|proce)\s+((?:https?://)?\S+)\s+([\d\.]+)\s+(gram|stars)(?:\s+(@\w+))?$"
     match = re.match(pattern, command_text, re.IGNORECASE)
     if not match:
         return None
 
     _, nft_link, price_value, currency, target_user = match.groups()
+
+    # Нормализуем ссылку: убираем протокол, если есть, и добавляем https://
+    clean_link = re.sub(r"^https?://", "", nft_link, flags=re.IGNORECASE)
+    nft_link = f"https://{clean_link}"
+
     price_text = f"{price_value} ⭐" if currency.lower() == "stars" else f"{price_value} 💎"
 
-    nft_name_formatted = nft_link.split('/')[-1].replace('-', '').capitalize()
+    # Имя NFT берём из последней части ссылки (после /)
+    nft_name_formatted = clean_link.split('/')[-1].replace('-', '').capitalize()
     user_link = f"<a href='tg://user?id={message.from_user.id}'>{message.from_user.full_name}</a>"
 
     final_text = t["offer"].format(
