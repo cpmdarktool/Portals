@@ -298,26 +298,46 @@ async def reject_user(callback: types.CallbackQuery):
     await callback.message.edit_text(f"❌ Пользователь <code>{user_id}</code> отклонен.")
     await callback.answer()
 
+# ============================================================
+# /price — РАБОТАЕТ ТОЛЬКО В БИЗНЕС-ЧАТАХ (автоматизация чатов)
+# ============================================================
+
 @dp.business_message(F.text.regexp(r"^/(price|prace|proce)\s+"))
 async def handle_business_price(message: types.Message):
-    if get_user_role(message.from_user.id) not in ["admin", "user"]: return
+    # Работает только при наличии бизнес-подключения
+    if not message.business_connection_id:
+        return
+
+    if get_user_role(message.from_user.id) not in ["admin", "user"]:
+        return
+
     try:
         await bot.delete_business_messages(
             business_connection_id=message.business_connection_id,
             message_ids=[message.message_id]
         )
-    except Exception:
-        pass
-    await create_offer(message.chat.id, message.from_user.id, message.from_user.full_name, message.text, message.business_connection_id)
+    except Exception as e:
+        logging.error(f"Не удалось удалить команду: {e}")
 
+    await create_offer(
+        message.chat.id,
+        message.from_user.id,
+        message.from_user.full_name,
+        message.text,
+        message.business_connection_id
+    )
+
+# Опционально: подсказка, если /price пишут в самом боте (личка)
 @dp.message(F.text.regexp(r"^/(price|prace|proce)\s+"))
-async def handle_private_price(message: types.Message):
-    if get_user_role(message.from_user.id) not in ["admin", "user"]: return
-    try:
-        await message.delete()
-    except Exception:
-        pass
-    await create_offer(message.chat.id, message.from_user.id, message.from_user.full_name, message.text)
+async def price_wrong_chat(message: types.Message):
+    if get_user_role(message.from_user.id) not in ["admin", "user"]:
+        return
+    await message.reply(
+        "⚠️ Команда /price работает только в <b>автоматизации чатов</b> "
+        "(бизнес-подключение). В самом боте она недоступна."
+    )
+
+# ============================================================
 
 @dp.callback_query(F.data.startswith("accept:"))
 async def accept_offer(callback: types.CallbackQuery):
