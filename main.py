@@ -241,7 +241,7 @@ async def start_command(message: types.Message):
     if role in ["admin", "user"]:
         await message.answer(
             "👋 <b>Добро пожаловать!</b>\n\n"
-            "Здесь вы можете собрать оффер для подарка.\n"
+            "Здесь вы можете собрать команду для оффера.\n"
             "Нажмите кнопку ниже, чтобы начать:",
             reply_markup=main_menu_keyboard()
         )
@@ -297,8 +297,7 @@ async def create_lang_chosen(callback: types.CallbackQuery, state: FSMContext):
     lang_names = {"ru": "🇷🇺 Русский", "en": "🇬🇧 English", "zh": "🇨🇳 中文"}
     await callback.message.edit_text(
         f"🌐 Язык: <b>{lang_names[lang]}</b>\n\n"
-        f"🔗 <b>Шаг 2/4.</b> Скинь ссылку на NFT "
-        f"(можно без <code>https://</code>, например: <code>t.me/nft/PoolFloat-148876</code>):"
+        f"🔗 <b>Шаг 2/4.</b> Скинь ссылку на NFT:"
     )
     await callback.answer()
 
@@ -349,39 +348,26 @@ async def create_got_amount(message: types.Message, state: FSMContext):
 
     lang = data["lang"]
     nft_link = data["nft_link"]
-    clean_link = data["clean_link"]
     currency = data["currency"]
-    t = TEXTS[lang]
-    price_text = f"{raw_amount} ⭐" if currency == "stars" else f"{raw_amount} 💎"
-    nft_name_formatted = clean_link.split('/')[-1].replace('-', '').capitalize()
 
-    offer_text = t["offer"].format(
-        hidden=ZW * 3, nft_link=nft_link, user_link="{ПОЛЬЗОВАТЕЛЬ}",
-        price=price_text, nft_name=nft_name_formatted
-    )
-
-    if lang == "ru":
-        copy_text = (f"{nft_link}\nПользователь {{ПОЛЬЗОВАТЕЛЬ}}\n"
-                     f"предлагает вам {price_text} за подарок\n\"{nft_name_formatted}\".\n\n"
-                     f"Предложение действует еще 24h 00m.")
-    elif lang == "en":
-        copy_text = (f"{nft_link}\nUser {{USER}}\n"
-                     f"offers you {price_text} for the gift\n\"{nft_name_formatted}\".\n\n"
-                     f"Offer valid for another 24h 00m.")
-    else:
-        copy_text = (f"{nft_link}\n用户 {{USER}}\n"
-                     f"向您提供 {price_text} 购买礼物\n\"{nft_name_formatted}\"。\n\n"
-                     f"报价有效期为 24小时 00分钟。")
+    # Команда, соответствующая языку
+    cmd_map = {"ru": "/price", "en": "/prace", "zh": "/proce"}
+    command_text = f"{cmd_map[lang]} {nft_link} {raw_amount} {currency}"
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📋 Скопировать оффер", copy_text=CopyTextButton(text=copy_text))],
+        [InlineKeyboardButton(
+            text="📋 Скопировать команду",
+            copy_text=CopyTextButton(text=command_text)
+        )],
         [InlineKeyboardButton(text="🔄 Создать новый", callback_data="create_restart")]
     ])
 
     await message.answer(
-        f"✅ <b>Готовый оффер:</b>\n\n<blockquote>{offer_text}</blockquote>\n\n"
-        f"Нажми «📋 Скопировать оффер» — текст скопируется в буфер.",
-        reply_markup=keyboard, disable_web_page_preview=True
+        f"✅ <b>Готовая команда для оффера:</b>\n\n"
+        f"<code>{command_text}</code>\n\n"
+        f"Нажми «📋 Скопировать команду» — и вставь её в бизнес-чат.",
+        reply_markup=keyboard,
+        disable_web_page_preview=True
     )
 
 @dp.callback_query(F.data == "create_restart")
