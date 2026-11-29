@@ -6,10 +6,13 @@ import aiohttp
 import sqlite3
 from threading import Thread
 from flask import Flask
-from aiogram import Bot, Dispatcher, types, F
+from aiogram import Bot, Dispatcher, types, F, BaseMiddleware
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile, CopyTextButton
+from aiogram.types import TelegramObject
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 RENDER_URL = "https://portals-1.onrender.com"
@@ -19,10 +22,12 @@ logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
+# ---------------- БАЗА ----------------
 def init_db():
     conn = sqlite3.connect('users.db')
     cursor = conn.cursor()
     cursor.execute('''CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, role TEXT)''')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS usernames (username TEXT PRIMARY KEY, id INTEGER)''')
     cursor.execute("INSERT OR IGNORE INTO users (id, role) VALUES (?, ?)", (MAIN_ADMIN_ID, "admin"))
     conn.commit()
     conn.close()
@@ -57,8 +62,49 @@ def get_all_users():
     conn.close()
     return users
 
+def save_username(username: str, user_id: int):
+    if not username:
+        return
+    conn = sqlite3.connect('users.db')
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR REPLACE INTO usernames (username, id) VALUES (?, ?)",
+                   (username.lower(), user_id))
+    conn.commit()
+    conn.close()
+
+def resolve_target(raw: str):
+    """'123456789' → int, '@username' → id из БД, иначе None."""
+    raw = raw.strip()
+    if raw.isdigit():
+        return int(raw)
+    if raw.startswith("@"):
+        conn = sqlite3.connect('users.db')
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM usernames WHERE username = ?", (raw[1:].lower(),))
+        row = cursor.fetchone()
+        conn.close()
+        return row[0] if row else None
+    return None
+
 init_db()
 
+# ---------------- MIDDLEWARE (запоминает username) ----------------
+class UsernameSaver(BaseMiddleware):
+    async def __call__(self, handler, event: TelegramObject, data):
+        user = None
+        if hasattr(event, "from_user") and event.from_user:
+            user = event.from_user
+        elif hasattr(event, "message") and event.message and event.message.from_user:
+            user = event.message.from_user
+        if user and user.username:
+            save_username(user.username, user.id)
+        return await handler(event, data)
+
+dp.message.middleware(UsernameSaver())
+dp.business_message.middleware(UsernameSaver())
+dp.callback_query.middleware(UsernameSaver())
+
+# ---------------- FLASK / KEEP-ALIVE ----------------
 app = Flask(__name__)
 
 @app.route('/')
@@ -79,6 +125,7 @@ async def keep_alive():
             pass
         await asyncio.sleep(600)
 
+# ---------------- ТЕКСТЫ ----------------
 TEXTS = {
     "ru": {
         "offer": "<a href='{nft_link}'>{hidden}</a>\nПользователь {user_link}\nпредлагает вам {price} за подарок\n\"{nft_name}\".\n\nПредложение действует еще 24h 00m.",
@@ -105,14 +152,12 @@ TEXTS = {
 
 ZW = "\u200b"
 
-
+# ---------------- /price ХЕЛПЕРЫ ----------------
 def build_offer_content(message: types.Message, command_text: str):
-    """Парсит команду и возвращает (lang, final_text, keyboard, price_text) или None."""
     command = command_text.split()[0].lower()
     lang = "ru" if command == "/price" else ("en" if command == "/prace" else "zh")
     t = TEXTS[lang]
 
-    # https:// и http:// теперь ОПЦИОНАЛЬНЫ
     pattern = r"^/(price|prace|proce)\s+((?:https?://)?\S+)\s+([\d\.]+)\s+(gram|stars)(?:\s+(@\w+))?$"
     match = re.match(pattern, command_text, re.IGNORECASE)
     if not match:
@@ -120,22 +165,16 @@ def build_offer_content(message: types.Message, command_text: str):
 
     _, nft_link, price_value, currency, target_user = match.groups()
 
-    # Нормализуем ссылку: убираем протокол, если есть, и добавляем https://
     clean_link = re.sub(r"^https?://", "", nft_link, flags=re.IGNORECASE)
     nft_link = f"https://{clean_link}"
 
     price_text = f"{price_value} ⭐" if currency.lower() == "stars" else f"{price_value} 💎"
-
-    # Имя NFT берём из последней части ссылки (после /)
     nft_name_formatted = clean_link.split('/')[-1].replace('-', '').capitalize()
     user_link = f"<a href='tg://user?id={message.from_user.id}'>{message.from_user.full_name}</a>"
 
     final_text = t["offer"].format(
-        hidden=ZW * 3,
-        nft_link=nft_link,
-        user_link=user_link,
-        price=price_text,
-        nft_name=nft_name_formatted
+        hidden=ZW * 3, nft_link=nft_link, user_link=user_link,
+        price=price_text, nft_name=nft_name_formatted
     )
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -144,25 +183,18 @@ def build_offer_content(message: types.Message, command_text: str):
             InlineKeyboardButton(text=t["btn_accept"], callback_data=f"accept:{price_text}:{lang}")
         ]
     ])
-
     return lang, final_text, keyboard, price_text
 
 
 async def edit_to_offer(message: types.Message, business_connection_id: str) -> bool:
-    """Редактирует сообщение с командой, превращая его в оффер. Возвращает True при успехе."""
     content = build_offer_content(message, message.text)
     if not content:
         return False
-
     _, final_text, keyboard, _ = content
-
     try:
         await bot.edit_message_text(
-            text=final_text,
-            chat_id=message.chat.id,
-            message_id=message.message_id,
-            business_connection_id=business_connection_id,
-            reply_markup=keyboard,
+            text=final_text, chat_id=message.chat.id, message_id=message.message_id,
+            business_connection_id=business_connection_id, reply_markup=keyboard,
             disable_web_page_preview=False
         )
         return True
@@ -172,7 +204,6 @@ async def edit_to_offer(message: types.Message, business_connection_id: str) -> 
 
 
 async def send_with_retry(coro_func, retries=3, delay=1):
-    """Повторяет вызов до retries раз. Возвращает результат или None."""
     for attempt in range(retries):
         try:
             return await coro_func()
@@ -184,166 +215,338 @@ async def send_with_retry(coro_func, retries=3, delay=1):
 
 
 async def send_new_offer(message: types.Message, business_connection_id: str = None) -> bool:
-    """Fallback: отправляет оффер новым сообщением. Возвращает True при успехе."""
     content = build_offer_content(message, message.text)
     if not content:
         return False
-
     _, final_text, keyboard, _ = content
-
     result = await send_with_retry(lambda: bot.send_message(
-        chat_id=message.chat.id,
-        text=final_text,
+        chat_id=message.chat.id, text=final_text,
         business_connection_id=business_connection_id,
-        reply_markup=keyboard,
-        disable_web_page_preview=False
+        reply_markup=keyboard, disable_web_page_preview=False
     ))
-
     return result is not None
 
+# ---------------- МЕНЮ ----------------
+def main_menu_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🛠 Создать оффер", callback_data="open_create")]
+    ])
 
+# ---------------- /start ----------------
 @dp.message(F.text == "/start")
 async def start_command(message: types.Message):
     user_id = message.from_user.id
     role = get_user_role(user_id)
 
     if role in ["admin", "user"]:
+        await message.answer(
+            "👋 <b>Добро пожаловать!</b>\n\n"
+            "Здесь вы можете собрать оффер для подарка.\n"
+            "Нажмите кнопку ниже, чтобы начать:",
+            reply_markup=main_menu_keyboard()
+        )
         return
 
+    # Неодобренные — молча заявка админу
     admin_text = (
         f"🔔 <b>Новая заявка на доступ!</b>\n\n"
         f"👤 Имя: {message.from_user.full_name}\n"
         f"🆔 ID: <code>{user_id}</code>\n"
         f"🔗 Юзернейм: @{message.from_user.username or 'нет'}"
     )
-
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="✅ Принять", callback_data=f"approve:{user_id}"),
             InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject:{user_id}")
         ]
     ])
-
     try:
         await bot.send_message(MAIN_ADMIN_ID, admin_text, reply_markup=keyboard)
     except Exception as e:
         logging.error(f"Ошибка при отправке заявки: {e}")
 
+# ---------------- /create FSM ----------------
+class CreateOffer(StatesGroup):
+    choosing_lang = State()
+    waiting_link = State()
+    choosing_currency = State()
+    waiting_amount = State()
+
+@dp.callback_query(F.data == "open_create")
+async def open_create(callback: types.CallbackQuery, state: FSMContext):
+    if get_user_role(callback.from_user.id) not in ["admin", "user"]:
+        await callback.answer()
+        return
+    await callback.answer()
+    await state.clear()
+    await state.set_state(CreateOffer.choosing_lang)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🇷🇺 Русский", callback_data="create_lang:ru"),
+            InlineKeyboardButton(text="🇬🇧 English", callback_data="create_lang:en"),
+            InlineKeyboardButton(text="🇨🇳 中文", callback_data="create_lang:zh"),
+        ]
+    ])
+    await callback.message.answer("🌐 <b>Шаг 1/4.</b> Выбери язык оффера:", reply_markup=keyboard)
+
+@dp.callback_query(F.data.startswith("create_lang:"), CreateOffer.choosing_lang)
+async def create_lang_chosen(callback: types.CallbackQuery, state: FSMContext):
+    lang = callback.data.split(":")[1]
+    await state.update_data(lang=lang)
+    await state.set_state(CreateOffer.waiting_link)
+    lang_names = {"ru": "🇷🇺 Русский", "en": "🇬🇧 English", "zh": "🇨🇳 中文"}
+    await callback.message.edit_text(
+        f"🌐 Язык: <b>{lang_names[lang]}</b>\n\n"
+        f"🔗 <b>Шаг 2/4.</b> Скинь ссылку на NFT "
+        f"(можно без <code>https://</code>, например: <code>t.me/nft/PoolFloat-148876</code>):"
+    )
+    await callback.answer()
+
+@dp.message(CreateOffer.waiting_link)
+async def create_got_link(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("❌ Нужна текстовая ссылка. Попробуй ещё раз:")
+        return
+    raw = message.text.strip()
+    clean_link = re.sub(r"^https?://", "", raw, flags=re.IGNORECASE)
+    full_url = f"https://{clean_link}"
+    await state.update_data(nft_link=full_url, clean_link=clean_link)
+    await state.set_state(CreateOffer.choosing_currency)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="💎 Gram", callback_data="create_cur:gram"),
+            InlineKeyboardButton(text="⭐ Stars", callback_data="create_cur:stars"),
+        ]
+    ])
+    await message.answer(
+        f"🔗 Ссылка: <code>{full_url}</code>\n\n💱 <b>Шаг 3/4.</b> Выбери валюту:",
+        reply_markup=keyboard, disable_web_page_preview=True
+    )
+
+@dp.callback_query(F.data.startswith("create_cur:"), CreateOffer.choosing_currency)
+async def create_cur_chosen(callback: types.CallbackQuery, state: FSMContext):
+    currency = callback.data.split(":")[1]
+    await state.update_data(currency=currency)
+    await state.set_state(CreateOffer.waiting_amount)
+    cur_label = "💎 Gram" if currency == "gram" else "⭐ Stars"
+    await callback.message.edit_text(
+        f"💱 Валюта: <b>{cur_label}</b>\n\n🔢 <b>Шаг 4/4.</b> Напиши количество {cur_label}:"
+    )
+    await callback.answer()
+
+@dp.message(CreateOffer.waiting_amount)
+async def create_got_amount(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("❌ Нужно число. Попробуй ещё раз:")
+        return
+    raw_amount = message.text.strip().replace(",", ".")
+    if not re.match(r"^\d+(\.\d+)?$", raw_amount):
+        await message.answer("❌ Введи число (например: <code>10</code> или <code>10.5</code>):")
+        return
+
+    data = await state.get_data()
+    await state.clear()
+
+    lang = data["lang"]
+    nft_link = data["nft_link"]
+    clean_link = data["clean_link"]
+    currency = data["currency"]
+    t = TEXTS[lang]
+    price_text = f"{raw_amount} ⭐" if currency == "stars" else f"{raw_amount} 💎"
+    nft_name_formatted = clean_link.split('/')[-1].replace('-', '').capitalize()
+
+    offer_text = t["offer"].format(
+        hidden=ZW * 3, nft_link=nft_link, user_link="{ПОЛЬЗОВАТЕЛЬ}",
+        price=price_text, nft_name=nft_name_formatted
+    )
+
+    if lang == "ru":
+        copy_text = (f"{nft_link}\nПользователь {{ПОЛЬЗОВАТЕЛЬ}}\n"
+                     f"предлагает вам {price_text} за подарок\n\"{nft_name_formatted}\".\n\n"
+                     f"Предложение действует еще 24h 00m.")
+    elif lang == "en":
+        copy_text = (f"{nft_link}\nUser {{USER}}\n"
+                     f"offers you {price_text} for the gift\n\"{nft_name_formatted}\".\n\n"
+                     f"Offer valid for another 24h 00m.")
+    else:
+        copy_text = (f"{nft_link}\n用户 {{USER}}\n"
+                     f"向您提供 {price_text} 购买礼物\n\"{nft_name_formatted}\"。\n\n"
+                     f"报价有效期为 24小时 00分钟。")
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📋 Скопировать оффер", copy_text=CopyTextButton(text=copy_text))],
+        [InlineKeyboardButton(text="🔄 Создать новый", callback_data="create_restart")]
+    ])
+
+    await message.answer(
+        f"✅ <b>Готовый оффер:</b>\n\n<blockquote>{offer_text}</blockquote>\n\n"
+        f"Нажми «📋 Скопировать оффер» — текст скопируется в буфер.",
+        reply_markup=keyboard, disable_web_page_preview=True
+    )
+
+@dp.callback_query(F.data == "create_restart")
+async def create_restart(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.delete()
+    await open_create(callback, state)
+
+# ---------------- /cancel ----------------
+@dp.message(F.text == "/cancel")
+async def cancel_create(message: types.Message, state: FSMContext):
+    current = await state.get_state()
+    if current is None:
+        return
+    await state.clear()
+    await message.answer("❌ Создание оффера отменено.")
+
+# ---------------- АДМИН-ПАНЕЛЬ ----------------
 @dp.message(F.text == "/adminpanel")
 async def admin_panel(message: types.Message):
     if get_user_role(message.from_user.id) != "admin":
         return
-
     text = (
         "👑 <b>Админ-панель</b>\n\n"
-        "Доступные команды:\n"
-        "📋 <code>/list_users</code> — Список всех участников\n"
-        "➕ <code>/add_admin [ID]</code> — Назначить админом\n"
-        "➕ <code>/add_user [ID]</code> — Добавить пользователя\n"
-        "❌ <code>/del [ID]</code> — Удалить пользователя по ID\n"
-        "📥 <code>/download_db</code> — Скачать файл базы\n"
+        "📋 <code>/list_users</code> — Список участников\n"
+        "➕ <code>/add_admin ID|@username ...</code> — Назначить админами\n"
+        "➕ <code>/add_user ID|@username ...</code> — Добавить пользователей\n"
+        "❌ <code>/del ID|@username ...</code> — Удалить пользователей\n"
+        "📥 <code>/download_db</code> — Скачать базу\n\n"
+        "<i>Можно несколько через пробел.</i>"
     )
-
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📥 Скачать базу (users.db)", callback_data="download_db")]
+        [InlineKeyboardButton(text="📥 Скачать базу", callback_data="download_db")]
     ])
-
     await message.answer(text, reply_markup=keyboard)
 
 @dp.message(F.text == "/list_users")
 async def list_users(message: types.Message):
     if get_user_role(message.from_user.id) != "admin": return
     users = get_all_users()
-    if not users:
-        return
-
-    text = "👥 <b>Список участников:</b>\n\n"
+    if not users: return
+    text = "👥 <b>Участники:</b>\n\n"
     for u_id, role in users:
         icon = "👑" if role == "admin" else "👤"
         text += f"{icon} <code>{u_id}</code> — {role}\n"
-
     await message.answer(text)
 
-@dp.message(F.text.startswith("/add_admin"))
-async def add_admin_cmd(message: types.Message):
-    if get_user_role(message.from_user.id) != "admin": return
-    try:
-        target_id = int(message.text.split()[1])
-        add_user(target_id, "admin")
-        await message.answer(f"👑 Пользователь {target_id} назначен админом.")
+# ---------------- МАССОВОЕ ДОБАВЛЕНИЕ / УДАЛЕНИЕ ----------------
+async def process_add(message: types.Message, args: list, role: str):
+    if get_user_role(message.from_user.id) != "admin":
+        return
+    if not args:
+        await message.answer(
+            f"❌ Формат: <code>/{'add_admin' if role == 'admin' else 'add_user'} "
+            f"123456789 @username ...</code>"
+        )
+        return
+
+    added, failed = [], []
+    for raw in args:
+        target_id = resolve_target(raw)
+        if target_id is None:
+            failed.append(f"{raw} (не найден)")
+            continue
+        add_user(target_id, role)
+        added.append(f"<code>{target_id}</code> ({raw})")
         try:
-            await bot.send_message(target_id, "👑 Вам выданы права администратора в боте.")
-        except:
-            pass
-    except:
-        await message.answer("❌ Формат: /add_admin 123456789")
+            if role == "admin":
+                await bot.send_message(
+                    target_id,
+                    "👑 <b>Вам выданы права администратора!</b>\n\nВыберите действие:",
+                    reply_markup=main_menu_keyboard()
+                )
+            else:
+                await bot.send_message(
+                    target_id,
+                    "🎉 <b>Вас приняли!</b>\n\nТеперь вам доступен конструктор офферов."
+                )
+                await bot.send_message(
+                    target_id, "Выберите действие:",
+                    reply_markup=main_menu_keyboard()
+                )
+        except Exception as e:
+            logging.error(f"Не удалось уведомить {target_id}: {e}")
+
+    report = ""
+    if added:
+        report += f"✅ <b>Добавлены ({len(added)}):</b>\n" + "\n".join(added) + "\n\n"
+    if failed:
+        report += f"❌ <b>Не найдены ({len(failed)}):</b>\n" + "\n".join(failed)
+    await message.answer(report or "⚠️ Никого не добавлено.")
 
 @dp.message(F.text.startswith("/add_user"))
 async def add_user_cmd(message: types.Message):
-    if get_user_role(message.from_user.id) != "admin": return
-    try:
-        target_id = int(message.text.split()[1])
-        add_user(target_id, "user")
-        await message.answer(f"✅ Пользователь {target_id} добавлен.")
-        try:
-            await bot.send_message(target_id, "🎉 Вам выдан доступ к боту!")
-        except:
-            pass
-    except:
-        await message.answer("❌ Формат: /add_user 123456789")
+    await process_add(message, message.text.split()[1:], "user")
+
+@dp.message(F.text.startswith("/add_admin"))
+async def add_admin_cmd(message: types.Message):
+    await process_add(message, message.text.split()[1:], "admin")
 
 @dp.message(F.text.startswith("/del"))
 async def del_user_cmd(message: types.Message):
-    if get_user_role(message.from_user.id) != "admin": return
-
-    args = message.text.split()
-    if len(args) < 2:
-        await message.answer("❌ Формат: /del 123456789 (ID пользователя)")
+    if get_user_role(message.from_user.id) != "admin":
+        return
+    args = message.text.split()[1:]
+    if not args:
+        await message.answer("❌ Формат: <code>/del 123456789 @username</code>")
         return
 
-    try:
-        target_id = int(args[1])
-    except ValueError:
-        await message.answer("❌ Ошибка: нужно ввести цифровой ID, а не @юзернейм.")
-        return
+    deleted, failed = [], []
+    for raw in args:
+        target_id = resolve_target(raw)
+        if target_id is None:
+            failed.append(f"{raw} (не найден)")
+            continue
+        if target_id == MAIN_ADMIN_ID:
+            failed.append(f"{raw} (главный админ)")
+            continue
+        del_user(target_id)
+        deleted.append(f"<code>{target_id}</code> ({raw})")
 
-    if target_id == MAIN_ADMIN_ID:
-        await message.answer("❌ Нельзя удалить главного админа.")
-        return
-
-    del_user(target_id)
-    await message.answer(f"✅ Пользователь {target_id} удален из базы.")
+    report = ""
+    if deleted:
+        report += f"✅ <b>Удалены ({len(deleted)}):</b>\n" + "\n".join(deleted) + "\n\n"
+    if failed:
+        report += f"❌ <b>Не удалены ({len(failed)}):</b>\n" + "\n".join(failed)
+    await message.answer(report or "⚠️ Никого не удалено.")
 
 @dp.message(F.text == "/download_db")
 async def download_db_cmd(message: types.Message):
     if get_user_role(message.from_user.id) != "admin": return
     try:
-        file = FSInputFile("users.db")
-        await message.answer_document(file, caption="📦 Файл базы данных")
+        await message.answer_document(FSInputFile("users.db"), caption="📦 База данных")
     except Exception as e:
         await message.answer(f"❌ Ошибка: {e}")
 
 @dp.callback_query(F.data == "download_db")
 async def download_db_callback(callback: types.CallbackQuery):
-    if get_user_role(callback.from_user.id) != "admin": return
+    if get_user_role(callback.from_user.id) != "admin":
+        await callback.answer(); return
     try:
-        file = FSInputFile("users.db")
-        await callback.message.answer_document(file, caption="📦 Файл базы данных")
+        await callback.message.answer_document(FSInputFile("users.db"), caption="📦 База данных")
     except Exception as e:
         await callback.message.answer(f"❌ Ошибка: {e}")
     await callback.answer()
 
+# ---------------- APPROVE / REJECT ----------------
 @dp.callback_query(F.data.startswith("approve:"))
 async def approve_user(callback: types.CallbackQuery):
     if get_user_role(callback.from_user.id) != "admin": return
     user_id = int(callback.data.split(":")[1])
     add_user(user_id, "user")
-
     await callback.message.edit_text(f"✅ Пользователь <code>{user_id}</code> одобрен.")
     try:
-        await bot.send_message(user_id, "🎉 Ваша заявка одобрена! Теперь вы можете использовать /price.")
-    except:
-        pass
+        await bot.send_message(
+            user_id,
+            "🎉 <b>Вас приняли!</b>\n\nТеперь вам доступен конструктор офферов."
+        )
+        await bot.send_message(
+            user_id,
+            "Выберите действие:",
+            reply_markup=main_menu_keyboard()
+        )
+    except Exception as e:
+        logging.error(f"Не удалось уведомить {user_id}: {e}")
     await callback.answer()
 
 @dp.callback_query(F.data.startswith("reject:"))
@@ -353,30 +556,14 @@ async def reject_user(callback: types.CallbackQuery):
     await callback.message.edit_text(f"❌ Пользователь <code>{user_id}</code> отклонен.")
     await callback.answer()
 
-# ============================================================
-# /price — только бизнес-чаты (автоматизация чатов)
-# Основной путь: РЕДАКТИРУЕМ сообщение с командой → оффер
-# Fallback: если редактирование не удалось — отправляем новое + удаляем старое
-# ============================================================
-
+# ---------------- /price (бизнес-чаты) ----------------
 @dp.business_message(F.text.regexp(r"^/(price|prace|proce)\s+"))
 async def handle_business_price(message: types.Message):
-    if not message.business_connection_id:
-        return
-
-    if get_user_role(message.from_user.id) not in ["admin", "user"]:
-        return
-
-    # 1. Пробуем превратить команду в оффер (редактирование на месте)
+    if not message.business_connection_id: return
+    if get_user_role(message.from_user.id) not in ["admin", "user"]: return
     edited = await edit_to_offer(message, message.business_connection_id)
-
-    if edited:
-        return
-
-    # 2. Fallback: отправить новое сообщение и удалить команду
-    logging.info("Редактирование не удалось, использую fallback (send + delete)")
+    if edited: return
     sent = await send_new_offer(message, message.business_connection_id)
-
     if sent:
         try:
             await bot.delete_business_messages(
@@ -386,67 +573,14 @@ async def handle_business_price(message: types.Message):
         except Exception as e:
             logging.error(f"Не удалось удалить команду: {e}")
 
-# Подсказка, если /price пишут в самом боте (личка)
 @dp.message(F.text.regexp(r"^/(price|prace|proce)\s+"))
 async def price_wrong_chat(message: types.Message):
-    if get_user_role(message.from_user.id) not in ["admin", "user"]:
-        return
+    if get_user_role(message.from_user.id) not in ["admin", "user"]: return
     await message.reply(
-        "⚠️ Команда /price работает только в <b>автоматизации чатов</b> "
-        "(бизнес-подключение). В самом боте она недоступна."
+        "⚠️ Команда /price работает только в <b>автоматизации чатов</b> (бизнес-подключение)."
     )
 
-# ============================================================
-# СКРЫТАЯ КОМАНДА /spec — добавляет https:// к ссылке
-# Пользователь отправляет ссылку → бот возвращает её с https://
-# При нажатии на ссылку — копируется в буфер
-# ============================================================
-
-# Временное хранилище: user_id → ожидает ссылку
-spec_waiting = {}
-
-@dp.message(F.text == "/spec")
-async def spec_command(message: types.Message):
-    if get_user_role(message.from_user.id) not in ["admin", "user"]:
-        return
-
-    spec_waiting[message.from_user.id] = True
-    await message.answer(
-        "🔗 Скинь ссылку на подарок (например: <code>t.me/nft/12345</code>):"
-    )
-
-@dp.message(F.text & ~F.text.startswith("/"))
-async def spec_receive_link(message: types.Message):
-    user_id = message.from_user.id
-
-    # Обрабатываем только если пользователь в режиме ожидания ссылки
-    if not spec_waiting.get(user_id):
-        return
-
-    spec_waiting.pop(user_id, None)
-
-    raw = message.text.strip()
-
-    # Убираем уже существующий https:// или http://, чтобы не дублировать
-    cleaned = re.sub(r"^https?://", "", raw, flags=re.IGNORECASE)
-    full_url = f"https://{cleaned}"
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="📋 Скопировать ссылку",
-            copy_text=CopyTextButton(text=full_url)
-        )]
-    ])
-
-    await message.answer(
-        f"Ваша ссылка: <code>{full_url}</code>\n\n"
-        f"Нажми на ссылку или кнопку ниже, чтобы скопировать:",
-        reply_markup=keyboard,
-        disable_web_page_preview=True
-    )
-
-# ============================================================
-
+# ---------------- ACCEPT / DECLINE ----------------
 @dp.callback_query(F.data.startswith("accept:"))
 async def accept_offer(callback: types.CallbackQuery):
     await callback.answer()
@@ -454,24 +588,22 @@ async def accept_offer(callback: types.CallbackQuery):
         parts = callback.data.split(":")
         price_str, lang = parts[1], parts[2]
         t = TEXTS[lang]
-
-        target_username = "portalNftReplayer"
-        gift_link = f"tg://send_gift?to={target_username}"
-
+        gift_link = "tg://send_gift?to=portalNftReplayer"
         new_text = t["accepted"].format(transfer_bot="@portals_nftbot", price=price_str)
         new_keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=t["btn_transfer"], url=gift_link)]
         ])
-
         if callback.message.business_connection_id:
             await bot.edit_message_text(
-                text=new_text, chat_id=callback.message.chat.id, message_id=callback.message.message_id,
-                reply_markup=new_keyboard, business_connection_id=callback.message.business_connection_id
+                text=new_text, chat_id=callback.message.chat.id,
+                message_id=callback.message.message_id,
+                reply_markup=new_keyboard,
+                business_connection_id=callback.message.business_connection_id
             )
         else:
             await bot.edit_message_text(
-                text=new_text, chat_id=callback.message.chat.id, message_id=callback.message.message_id,
-                reply_markup=new_keyboard
+                text=new_text, chat_id=callback.message.chat.id,
+                message_id=callback.message.message_id, reply_markup=new_keyboard
             )
     except Exception as e:
         logging.error(f"Ошибка в кнопке: {e}")
@@ -479,14 +611,19 @@ async def accept_offer(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("decline:"))
 async def decline_offer(callback: types.CallbackQuery):
     lang = callback.data.split(":")[1]
-    msg = "Вы отклонили предложение." if lang == "ru" else ("You have declined the offer." if lang == "en" else "您已拒绝该报价。")
+    msg = ("Вы отклонили предложение." if lang == "ru"
+           else ("You have declined the offer." if lang == "en" else "您已拒绝该报价。"))
     await callback.answer(msg, show_alert=True)
 
+# ---------------- ЗАПУСК ----------------
 async def main():
     Thread(target=run_flask, daemon=True).start()
     asyncio.create_task(keep_alive())
     print("Бот запущен.")
-    await dp.start_polling(bot, allowed_updates=["business_connection", "business_message", "callback_query", "message"])
+    await dp.start_polling(
+        bot,
+        allowed_updates=["business_connection", "business_message", "callback_query", "message"]
+    )
 
 if __name__ == "__main__":
     try:
