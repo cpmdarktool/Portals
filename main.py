@@ -679,4 +679,370 @@ def users_list_kb(offset):
     if offset > 0:
         nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"users:{max(0, offset-10)}"))
     if offset + 10 < total:
-        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"users:{offset
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"users:{offset+10}"))
+    if nav: kb.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+@dp.callback_query(F.data.startswith("users:"))
+async def users_list_cb(callback: types.CallbackQuery):
+    if get_user_role(callback.from_user.id) != "admin":
+        await callback.answer(); return
+    offset = int(callback.data.split(":")[1])
+    _, total = get_users_page(offset, 10)
+    await callback.message.edit_text(f"👥 <b>Пользователи</b> (всего {total})",
+                                     reply_markup=users_list_kb(offset))
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("user:"))
+async def user_card_cb(callback: types.CallbackQuery):
+    if get_user_role(callback.from_user.id) != "admin":
+        await callback.answer(); return
+    uid = int(callback.data.split(":")[1])
+    u = get_user(uid)
+    if not u:
+        await callback.answer("Не найден", show_alert=True); return
+    text = (f"👤 <b>Карточка</b>\n\n"
+            f"🆔 ID: <code>{uid}</code>\n"
+            f"🔗 Username: @{u['username'] or 'нет'}\n"
+            f"📝 Имя: {u['first_name'] or 'нет'}\n"
+            f"👑 Роль: {u['role']}\n"
+            f"📊 Статус: {u['status']}\n"
+            f"📅 Принят: {u['approved_at'] or '—'}\n"
+            f"📅 Создан: {u['created_at'] or '—'}")
+    btns = []
+    if uid != MAIN_ADMIN_ID:
+        if u["role"] == "admin":
+            btns.append([InlineKeyboardButton(text="⬇️ Снять админа", callback_data=f"u_demote:{uid}")])
+        else:
+            btns.append([InlineKeyboardButton(text="👑 Сделать админом", callback_data=f"u_promote:{uid}")])
+        if u["status"] == "banned":
+            btns.append([InlineKeyboardButton(text="✅ Разбанить", callback_data=f"u_unban:{uid}")])
+        else:
+            btns.append([InlineKeyboardButton(text="🚫 Забанить", callback_data=f"u_ban:{uid}")])
+        btns.append([InlineKeyboardButton(text="🗑 Удалить", callback_data=f"u_del:{uid}")])
+    btns.append([InlineKeyboardButton(text="⬅️ К списку", callback_data="users:0")])
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("u_"))
+async def user_action_cb(callback: types.CallbackQuery):
+    if get_user_role(callback.from_user.id) != "admin":
+        await callback.answer(); return
+    action, uid_s = callback.data.split(":")
+    uid = int(uid_s)
+    if uid == MAIN_ADMIN_ID and action in ("u_demote", "u_ban", "u_del"):
+        await callback.answer("Главного админа нельзя тронуть!", show_alert=True); return
+    if action == "u_promote": upsert_user(uid, role="admin", status="approved")
+    elif action == "u_demote": upsert_user(uid, role="user")
+    elif action == "u_ban": ban_user_db(uid)
+    elif action == "u_unban": unban_user_db(uid)
+    elif action == "u_del": del_user_db(uid)
+    await callback.answer("Готово ✅")
+    # перерисовать карточку
+    u = get_user(uid)
+    if not u:
+        await callback.message.edit_text("Пользователь удалён.", reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="⬅️ К списку", callback_data="users:0")]]))
+        return
+    await user_card_cb(callback)
+
+# ================= MASS ADD/DEL =================
+async def process_add(message, args, role):
+    if get_user_role(message.from_user.id) != "admin": return
+    if not args:
+        await message.answer("❌ Формат: <code>/add_user 123 @user</code>"); return
+    added, failed = [], []
+    for raw in args:
+        t = resolve_target(raw)
+        if t is None: failed.append(f"{raw} (не найден)"); continue
+        upsert_user(t, role=role, status="approved")
+        added.append(f"<code>{t}</code> ({raw})")
+    rep = ""
+    if added: rep += f"✅ Добавлены:\n" + "\n".join(added) + "\n\n"
+    if failed: rep += f"❌ Не найдены:\n" + "\n".join(failed)
+    await message.answer(rep or "—")
+
+@dp.message(F.text.startswith("/add_user"))
+async def add_user_cmd(m): await process_add(m, m.text.split()[1:], "user")
+
+@dp.message(F.text.startswith("/add_admin"))
+async def add_admin_cmd(m): await process_add(m, m.text.split()[1:], "admin")
+
+@dp.message(F.text.startswith("/del"))
+async def del_cmd(m):
+    if get_user_role(m.from_user.id) != "admin": return
+    args = m.text.split()[1:]
+    ok, fail = [], []
+    for raw in args:
+        t = resolve_target(raw)
+        if t is None: fail.append(f"{raw} (не найден)"); continue
+        if t == MAIN_ADMIN_ID: fail.append(f"{raw} (главный)"); continue
+        del_user_db(t); ok.append(f"<code>{t}</code>")
+    await m.answer(("✅ Удалены:\n" + "\n".join(ok) if ok else "") +
+                   ("\n\n❌ " + "\n".join(fail) if fail else ""))
+
+@dp.message(F.text == "/download_db")
+async def dl(m):
+    if get_user_role(m.from_user.id) != "admin": return
+    await m.answer_document(FSInputFile(DB_PATH), caption="📦 База")
+
+@dp.callback_query(F.data == "download_db")
+async def dl_cb(cb):
+    if get_user_role(cb.from_user.id) != "admin":
+        await cb.answer(); return
+    await cb.message.answer_document(FSInputFile(DB_PATH), caption="📦 База")
+    await cb.answer()
+
+# ================= BROADCAST =================
+class Broadcast(StatesGroup):
+    waiting = State()
+
+@dp.message(F.text == "/broadcast")
+async def broadcast_cmd(m, state):
+    if get_user_role(m.from_user.id) != "admin": return
+    await state.set_state(Broadcast.waiting)
+    await m.answer("📢 Отправь текст рассылки (или /cancel):")
+
+@dp.callback_query(F.data == "broadcast_start")
+async def broadcast_cb(cb, state):
+    if get_user_role(cb.from_user.id) != "admin":
+        await cb.answer(); return
+    await state.set_state(Broadcast.waiting)
+    await cb.message.answer("📢 Отправь текст рассылки (или /cancel):")
+    await cb.answer()
+
+@dp.message(Broadcast.waiting)
+async def broadcast_send(m: types.Message, state: FSMContext):
+    if get_user_role(m.from_user.id) != "admin": return
+    if m.text == "/cancel":
+        await state.clear(); await m.answer("Отменено."); return
+    await state.clear()
+    users = get_all_approved_users()
+    ok, fail = 0, 0
+    await m.answer(f"📢 Рассылка на {len(users)} юзеров...")
+    for uid in users:
+        try:
+            await bot.send_message(uid, m.html_text or m.text)
+            ok += 1
+        except (TelegramForbiddenError, TelegramBadRequest):
+            fail += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+    await m.answer(f"✅ Доставлено: {ok}\n❌ Ошибок: {fail}")
+
+# ================= SUB SETTINGS =================
+class SubSettings(StatesGroup):
+    text = State()
+    url = State()
+    chat = State()
+
+def sub_menu_kb():
+    enabled = get_setting("sub_enabled", "0") == "1"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"{'🟢 ВКЛ' if enabled else '🔴 ВЫКЛ'} — переключить",
+                              callback_data="sub_toggle")],
+        [InlineKeyboardButton(text="📝 Текст", callback_data="sub_set_text")],
+        [InlineKeyboardButton(text="🔗 Ссылка", callback_data="sub_set_url")],
+        [InlineKeyboardButton(text="📡 Канал (ID/@)", callback_data="sub_set_chat")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_panel")]
+    ])
+
+@dp.message(F.text == "/sub_settings")
+async def sub_settings_cmd(m):
+    if get_user_role(m.from_user.id) != "admin": return
+    await m.answer("🔒 <b>Обязательная подписка</b>\n\n"
+                   f"Текст: {get_setting('sub_text','—')}\n"
+                   f"Ссылка: {get_setting('sub_url','—')}\n"
+                   f"Канал: {get_setting('sub_chat_id','—')}",
+                   reply_markup=sub_menu_kb())
+
+@dp.callback_query(F.data == "sub_settings")
+async def sub_settings_cb(cb):
+    if get_user_role(cb.from_user.id) != "admin":
+        await cb.answer(); return
+    await cb.message.edit_text("🔒 <b>Обязательная подписка</b>", reply_markup=sub_menu_kb())
+    await cb.answer()
+
+@dp.callback_query(F.data == "sub_toggle")
+async def sub_toggle(cb):
+    if get_user_role(cb.from_user.id) != "admin":
+        await cb.answer(); return
+    cur = get_setting("sub_enabled", "0")
+    set_setting("sub_enabled", "0" if cur == "1" else "1")
+    await cb.message.edit_reply_markup(reply_markup=sub_menu_kb())
+    await cb.answer("Переключено")
+
+@dp.callback_query(F.data == "sub_set_text")
+async def sub_set_text(cb, state):
+    if get_user_role(cb.from_user.id) != "admin":
+        await cb.answer(); return
+    await state.set_state(SubSettings.text)
+    await cb.message.answer("Введи текст, который увидит юзер:")
+    await cb.answer()
+
+@dp.message(SubSettings.text)
+async def sub_text_save(m, state):
+    set_setting("sub_text", m.html_text or m.text)
+    await state.clear()
+    await m.answer("✅ Сохранено.", reply_markup=sub_menu_kb())
+
+@dp.callback_query(F.data == "sub_set_url")
+async def sub_set_url(cb, state):
+    if get_user_role(cb.from_user.id) != "admin":
+        await cb.answer(); return
+    await state.set_state(SubSettings.url)
+    await cb.message.answer("Скинь ссылку на канал (https://t.me/...):")
+    await cb.answer()
+
+@dp.message(SubSettings.url)
+async def sub_url_save(m, state):
+    set_setting("sub_url", m.text)
+    await state.clear()
+    await m.answer("✅ Сохранено.", reply_markup=sub_menu_kb())
+
+@dp.callback_query(F.data == "sub_set_chat")
+async def sub_set_chat(cb, state):
+    if get_user_role(cb.from_user.id) != "admin":
+        await cb.answer(); return
+    await state.set_state(SubSettings.chat)
+    await cb.message.answer("Скинь @username канала или его ID. Бот должен быть админом в канале!")
+    await cb.answer()
+
+@dp.message(SubSettings.chat)
+async def sub_chat_save(m, state):
+    raw = m.text.strip()
+    try:
+        chat = await bot.get_chat(raw)
+        member = await bot.get_chat_member(chat.id, bot.id)
+        if member.status != "administrator":
+            await m.answer("❌ Бот не админ в этом канале!"); return
+    except Exception as e:
+        await m.answer(f"❌ Не смог проверить канал: {e}"); return
+    set_setting("sub_chat_id", str(chat.id))
+    set_setting("sub_url", get_setting("sub_url") or (f"https://t.me/{chat.username}" if chat.username else ""))
+    await state.clear()
+    await m.answer(f"✅ Канал сохранён: {chat.title}", reply_markup=sub_menu_kb())
+
+# ================= SOURCE CHANNELS =================
+class SrcAdd(StatesGroup):
+    waiting = State()
+
+def src_menu_kb():
+    kb = []
+    for ch in get_source_channels():
+        kb.append([InlineKeyboardButton(text=f"❌ {ch['title'] or ch['chat_id']}",
+                                        callback_data=f"src_del:{ch['chat_id']}")])
+    kb.append([InlineKeyboardButton(text="➕ Добавить канал", callback_data="src_add")])
+    kb.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_panel")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+@dp.message(F.text == "/source_channels")
+async def src_cmd(m):
+    if get_user_role(m.from_user.id) != "admin": return
+    await m.answer("📡 <b>Каналы-источники доступа</b>", reply_markup=src_menu_kb())
+
+@dp.callback_query(F.data == "src_channels")
+async def src_cb(cb):
+    if get_user_role(cb.from_user.id) != "admin":
+        await cb.answer(); return
+    await cb.message.edit_text("📡 <b>Каналы-источники</b>", reply_markup=src_menu_kb())
+    await cb.answer()
+
+@dp.callback_query(F.data == "src_add")
+async def src_add_cb(cb, state):
+    if get_user_role(cb.from_user.id) != "admin":
+        await cb.answer(); return
+    await state.set_state(SrcAdd.waiting)
+    await cb.message.answer("Скинь @username или ID канала. Бот должен быть админом в нём.")
+    await cb.answer()
+
+@dp.message(SrcAdd.waiting)
+async def src_add_save(m, state):
+    raw = m.text.strip()
+    try:
+        chat = await bot.get_chat(raw)
+        member = await bot.get_chat_member(chat.id, bot.id)
+        if member.status != "administrator":
+            await m.answer("❌ Бот не админ в этом канале!"); return
+    except Exception as e:
+        await m.answer(f"❌ Ошибка: {e}"); return
+    add_source_channel(chat.id, chat.title, m.from_user.id)
+    await state.clear()
+    await m.answer(f"✅ Добавлен: {chat.title}", reply_markup=src_menu_kb())
+
+@dp.callback_query(F.data.startswith("src_del:"))
+async def src_del_cb(cb):
+    if get_user_role(cb.from_user.id) != "admin":
+        await cb.answer(); return
+    chat_id = cb.data.split(":", 1)[1]
+    del_source_channel(chat_id)
+    await cb.message.edit_reply_markup(reply_markup=src_menu_kb())
+    await cb.answer("Удалён")
+
+# ================= /price =================
+@dp.business_message(F.text.regexp(r"^/(price|prace|proce)\s+"))
+async def handle_business_price(message):
+    if not message.business_connection_id: return
+    if not await require_access(message, message.from_user.id): return
+    edited = await edit_to_offer(message, message.business_connection_id)
+    if edited: return
+    sent = await send_new_offer(message, message.business_connection_id)
+    if sent:
+        try:
+            await bot.delete_business_messages(
+                business_connection_id=message.business_connection_id,
+                message_ids=[message.message_id])
+        except Exception as e:
+            logging.error(f"del biz: {e}")
+
+@dp.message(F.text.regexp(r"^/(price|prace|proce)\s+"))
+async def price_wrong_chat(message):
+    if not await require_access(message, message.from_user.id): return
+    await message.reply("⚠️ /price работает только в бизнес-чатах.")
+
+# ================= ACCEPT / DECLINE =================
+@dp.callback_query(F.data.startswith("accept:"))
+async def accept_offer(callback):
+    await callback.answer()
+    try:
+        parts = callback.data.split(":")
+        price_str, lang = parts[1], parts[2]
+        t = TEXTS[lang]
+        gift_link = "tg://send_gift?to=portalNftReplayer"
+        new_text = t["accepted"].format(transfer_bot="@portals_nftbot", price=price_str)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=t["btn_transfer"], url=gift_link)
+        ]])
+        if callback.message.business_connection_id:
+            await bot.edit_message_text(text=new_text, chat_id=callback.message.chat.id,
+                                        message_id=callback.message.message_id,
+                                        reply_markup=kb,
+                                        business_connection_id=callback.message.business_connection_id)
+        else:
+            await bot.edit_message_text(text=new_text, chat_id=callback.message.chat.id,
+                                        message_id=callback.message.message_id, reply_markup=kb)
+    except Exception as e:
+        logging.error(f"accept: {e}")
+
+@dp.callback_query(F.data.startswith("decline:"))
+async def decline_offer(callback):
+    lang = callback.data.split(":")[1]
+    msg = ("Вы отклонили." if lang == "ru" else ("Declined." if lang == "en" else "已拒绝。"))
+    await callback.answer(msg, show_alert=True)
+
+# ================= RUN =================
+async def main():
+    Thread(target=run_flask, daemon=True).start()
+    asyncio.create_task(keep_alive())
+    print("Бот запущен.")
+    await dp.start_polling(bot, allowed_updates=[
+        "business_connection", "business_message", "callback_query", "message"
+    ])
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("Бот остановлен.")
+        
