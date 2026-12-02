@@ -359,6 +359,26 @@ async def require_access(event, user_id: int) -> bool:
         return False
     return True
 
+# ================= ХЕЛПЕР УВЕДОМЛЕНИЙ АДМИНАМ =================
+async def notify_admins_channel_access(user, chat_title: str, source: str = "channel_member"):
+    """Уведомить админов о выдаче доступа через канал-источник.
+    source: 'channel_member' — вступил в канал; 'start_check' — проверка при /start
+    """
+    uid = user.id
+    text = (
+        f"📡 <b>Авто-доступ по каналу-источнику</b>\n\n"
+        f"📢 Канал: <b>{chat_title}</b>\n"
+        f"👤 Пользователь: {display_name(uid)}\n"
+        f"🆔 ID: <code>{uid}</code>\n"
+        f"🔗 Юзернейм: @{getattr(user, 'username', None) or 'нет'}\n\n"
+        f"Доступ выдан автоматически (подписка на канал-источник)."
+    )
+    for admin_id in get_all_admins():
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception as e:
+            logging.error(f"notify channel access admin {admin_id}: {e}")
+
 # ================= FLASK =================
 app = Flask(__name__)
 
@@ -478,8 +498,24 @@ async def start_command(message: types.Message):
         await message.answer("🚫 Вы заблокированы.")
         return
 
+    # === Авто-доступ через каналы-источники ===
     if await check_source_channels(uid):
-        upsert_user(uid, status="approved")
+        was_approved = u and u["status"] == "approved"
+        if not was_approved:
+            upsert_user(uid, status="approved",
+                        username=message.from_user.username,
+                        first_name=message.from_user.full_name)
+            # Уведомляем админов об авто-выдаче через /start
+            src_title = "канал-источник"
+            for ch in get_source_channels():
+                try:
+                    m = await bot.get_chat_member(ch["chat_id"], uid)
+                    if m.status in ("member", "administrator", "creator"):
+                        src_title = ch["title"] or ch["chat_id"]
+                        break
+                except Exception:
+                    continue
+            await notify_admins_channel_access(message.from_user, src_title, source="start_check")
         if not await check_subscription(uid):
             text = get_setting("sub_text", "Для доступа подпишитесь на канал.")
             await message.answer(f"🔒 <b>Требуется подписка</b>\n\n{text}",
@@ -500,7 +536,7 @@ async def start_command(message: types.Message):
 
     app_data = get_application(uid)
     if app_data and app_data["status"] == "pending":
-        await message.answer("⏳ <b>Заявка уже отправлена.</b>\nЖдите решения админа.")
+        # пользователю ничего не отправляем
         return
 
     create_application(uid)
@@ -522,7 +558,7 @@ async def start_command(message: types.Message):
             await bot.send_message(admin_id, admin_text, reply_markup=kb)
         except Exception as e:
             logging.error(f"send admin: {e}")
-    await message.answer("📨 <b>Заявка отправлена админам.</b>\nЖдите решения.")
+    # пользователю ничего не отправляем
 
 @dp.callback_query(F.data == "check_sub")
 async def check_sub_cb(callback: types.CallbackQuery):
@@ -641,14 +677,16 @@ async def approve_user(callback: types.CallbackQuery):
         try:
             await bot.send_message(a, f"ℹ️ Заявка {display_name(uid)} уже одобрена админом {display_name(callback.from_user.id)}.")
         except Exception: pass
+
+    # ✅ Уведомляем пользователя ТОЛЬКО при одобрении
     try:
-        await bot.send_message(uid, "🎉 <b>Вас приняли!</b>")
         if not await check_subscription(uid):
             text = get_setting("sub_text", "Для доступа подпишитесь на канал.")
             await bot.send_message(uid, f"🔒 <b>Требуется подписка</b>\n\n{text}",
                                    reply_markup=subscription_keyboard())
         else:
-            await bot.send_message(uid, "Выберите действие:", reply_markup=main_menu_keyboard())
+            await bot.send_message(uid, "🎉 <b>Вас приняли!</b>\nВыберите действие:",
+                                   reply_markup=main_menu_keyboard())
     except Exception as e:
         logging.error(f"notify user {uid}: {e}")
     await callback.answer()
@@ -665,9 +703,7 @@ async def reject_user(callback: types.CallbackQuery):
         try:
             await bot.send_message(a, f"ℹ️ Заявка {display_name(uid)} отклонена админом {display_name(callback.from_user.id)}.")
         except Exception: pass
-    try:
-        await bot.send_message(uid, "❌ Вас отклонили. Можете подать заявку снова через /start.")
-    except Exception: pass
+    # пользователю ничего не отправляем
     await callback.answer()
 
 # ================= ADMIN PANEL =================
@@ -1142,7 +1178,12 @@ async def src_add_save(m, state):
         await m.answer(f"❌ Ошибка: {e}"); return
     add_source_channel(chat.id, chat.title, m.from_user.id)
     await state.clear()
-    await m.answer(f"✅ Добавлен: {chat.title}", reply_markup=src_menu_kb())
+    await m.answer(
+        f"✅ Добавлен: {chat.title}\n\n"
+        f"ℹ️ Теперь все <b>новые</b> подписчики этого канала получат авто-доступ, "
+        f"а админам придёт уведомление.",
+        reply_markup=src_menu_kb()
+    )
 
 @dp.callback_query(F.data.startswith("src_del:"))
 async def src_del_cb(cb):
@@ -1406,6 +1447,38 @@ async def kn_ignore(cb):
     await cb.message.edit_text("❌ Проигнорировано.")
     await cb.answer()
 
+# ================= АВТО-ДОСТУП ПРИ ВСТУПЛЕНИИ В КАНАЛ-ИСТОЧНИК =================
+@dp.chat_member()
+async def on_chat_member(update: types.ChatMemberUpdated):
+    """Ловим вступления в каналы-источники для авто-выдачи доступа."""
+    chat_id = str(update.chat.id)
+    sources = {c["chat_id"] for c in get_source_channels()}
+    if chat_id not in sources:
+        return
+    new_status = update.new_chat_member.status
+    if new_status not in ("member", "administrator", "creator"):
+        return
+
+    user = update.new_chat_member.user
+    if user.is_bot:
+        return
+    uid = user.id
+
+    u = get_user(uid)
+    if u and u["status"] == "approved":
+        return  # уже имеет доступ
+    if u and u["status"] == "banned":
+        return
+
+    upsert_user(uid, status="approved",
+                username=user.username, first_name=user.full_name)
+
+    await notify_admins_channel_access(
+        user,
+        update.chat.title or chat_id,
+        source="channel_member"
+    )
+
 # ================= RUN =================
 async def main():
     Thread(target=run_flask, daemon=True).start()
@@ -1413,7 +1486,7 @@ async def main():
     print("Бот запущен.")
     await dp.start_polling(bot, allowed_updates=[
         "business_connection", "business_message", "callback_query", "message",
-        "my_chat_member"
+        "my_chat_member", "chat_member"
     ])
 
 if __name__ == "__main__":
