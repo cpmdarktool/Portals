@@ -22,8 +22,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-RENDER_URL = "https://portals-1.onrender.com"
-MAIN_ADMIN_ID = 8438026734
+RENDER_URL = "https://portals-2.onrender.com"
+MAIN_ADMIN_ID = 8850701296
 
 # ===== ДВЕ НЕЗАВИСИМЫЕ БАЗЫ =====
 DB_PATH = "users.db"          # ТОЛЬКО пользователи бота
